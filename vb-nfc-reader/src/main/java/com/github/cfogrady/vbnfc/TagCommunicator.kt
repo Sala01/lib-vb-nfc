@@ -74,6 +74,24 @@ class TagCommunicator(
 
     /** The step the exchange is in (or was in when it failed). */
     @Volatile var step: Step = Step.IDLE
+        private set(value) {
+            field = value
+            timelineBuffer.append(' ').append(value.name).append('@').append(android.os.SystemClock.elapsedRealtime() - createdAt).append("ms")
+        }
+    private val createdAt = android.os.SystemClock.elapsedRealtime()
+    private val timelineBuffer = StringBuffer()
+    /** The steps the exchange went through and when (milliseconds since this communicator was made), for the reports: " HANDSHAKE@0ms READY@41ms ...". */
+    val timeline: String get() = timelineBuffer.toString().trim()
+    /** The page being read when the exchange stopped (-1 before any page), and how many reads of pages were answered. */
+    @Volatile var lastPage: Int = -1
+        private set
+    @Volatile var pagesRead: Int = 0
+        private set
+    /** What the bracelet answered to the password: its bytes in hex, or the exception (text). The upstream library swallowed it; a wrong one only showed later as a checksum. */
+    @Volatile var authResult: String? = null
+        private set
+    /** The first 16 bytes the bracelet gave in the handshake (hex): device type, status, operation, DIM... */
+    @Volatile var rawHeader: String? = null
         private set
     /** What the bracelet said about itself in the last handshake (null before it answered): its device type, status flags and operation. */
     @Volatile var deviceTypeId: UShort? = null
@@ -120,6 +138,7 @@ class TagCommunicator(
     private fun fetchDeviceTranslatorAndHeader(): DeviceTranslatorAndHeader {
         val readData = nfcData.transceive(byteArrayOf(NFC_READ_COMMAND, HEADER_PAGE))
         Log.i("TagCommunicator", "First 4 Pages: ${FormatPagedBytes(readData)}")
+        rawHeader = readData.take(16).joinToString("") { "%02x".format(it) }
         val deviceTypeId = readData.getUInt16(4, ByteOrder.BIG_ENDIAN)
         this.deviceTypeId = deviceTypeId
         val translator = nfcDataTranslatorFactory.getNfcDataTranslator(deviceTypeId)
@@ -132,10 +151,12 @@ class TagCommunicator(
     private fun readNfcData(): ByteArray {
         val result = ByteArray(((LAST_DATA_PAGE +4)- START_DATA_PAGE) * 4)
         for (page in START_DATA_PAGE..LAST_DATA_PAGE step 4) {
+            lastPage = page
             val pages = nfcData.transceive(byteArrayOf(NFC_READ_COMMAND, page.toByte()))
             if (pages.size < 16) {
                 throw Exception("Failed to read page: $page")
             }
+            pagesRead += 1
             System.arraycopy(pages, 0, result, (page - START_DATA_PAGE)*4, pages.size)
         }
         return result
@@ -236,10 +257,12 @@ class TagCommunicator(
         try {
             val result = nfcData.transceive(byteArrayOf(NFC_PASSWORD_COMMAND, password[0], password[1], password[2], password[3]))
             Log.i(TAG, "PasswordAuth Result: ${result.toHexString()}")
+            authResult = result.toHexString() + (if (result.size == 1) " (refused)" else " (accepted)")
             if (result.size == 1) {
                 throw AuthenticationException("Authentication failed. Result: ${result.toHexString()}")
             }
         } catch (e: Exception) {
+            if (authResult == null) authResult = "exception " + e.javaClass.simpleName + ": " + e.message
             Log.e(TAG, "Exception: ${e.message}")
         }
     }
