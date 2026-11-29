@@ -69,29 +69,50 @@ class TagCommunicator(
 
     }
 
+    /** The steps of an exchange with the bracelet, in the order they happen: where it was when something failed. */
+    enum class Step { IDLE, HANDSHAKE, READY, AUTHENTICATING, READING, CONFIRMING, CHECKING_DIM, WRITING, FINISHING, DONE }
+
+    /** The step the exchange is in (or was in when it failed). */
+    @Volatile var step: Step = Step.IDLE
+        private set
+    /** What the bracelet said about itself in the last handshake (null before it answered): its device type, status flags and operation. */
+    @Volatile var deviceTypeId: UShort? = null
+        private set
+    @Volatile var headerStatus: Byte? = null
+        private set
+    @Volatile var headerOperation: Byte? = null
+        private set
+
     data class DeviceTranslatorAndHeader(val nfcHeader: NfcHeader, val translator: NfcDataTranslator<*>)
 
     @OptIn(ExperimentalStdlibApi::class)
     fun receiveCharacter(confirmReceive: (NfcCharacter)->Boolean = {true}): NfcCharacter {
+        step = Step.HANDSHAKE
         val translatorAndHeader = fetchDeviceTranslatorAndHeader()
         val header = translatorAndHeader.nfcHeader
         val translator = translatorAndHeader.translator
         Log.i(TAG, "Writing to make ready for operation")
+        step = Step.READY
         nfcData.transceive(translator.getOperationCommandBytes(header, OPERATION_READY))
         Log.i(TAG, "Authenticating")
 
+        step = Step.AUTHENTICATING
         passwordAuth(translator.cryptographicTransformer)
         Log.i(TAG, "Reading Character")
+        step = Step.READING
         val encryptedCharacterData = readNfcData()
         val decryptedCharacterData = translator.cryptographicTransformer.decryptData(encryptedCharacterData, nfcData.tag.id)
         checksumCalculator.checkChecksums(decryptedCharacterData)
         Log.i(TAG, "Decrypted NFC Data Received: ${decryptedCharacterData.toHexString()}")
         val nfcCharacter = translator.parseNfcCharacter(decryptedCharacterData)
         Log.i(TAG, "Known Character Stats: $nfcCharacter")
+        step = Step.CONFIRMING
         if(confirmReceive.invoke(nfcCharacter)) {
             Log.i(TAG, "Signaling operation complete")
+            step = Step.FINISHING
             nfcData.transceive(translator.getOperationCommandBytes(header, OPERATION_TRANSFERRED_TO_APP))
         }
+        step = Step.DONE
         return nfcCharacter
     }
 
@@ -100,8 +121,11 @@ class TagCommunicator(
         val readData = nfcData.transceive(byteArrayOf(NFC_READ_COMMAND, HEADER_PAGE))
         Log.i("TagCommunicator", "First 4 Pages: ${FormatPagedBytes(readData)}")
         val deviceTypeId = readData.getUInt16(4, ByteOrder.BIG_ENDIAN)
+        this.deviceTypeId = deviceTypeId
         val translator = nfcDataTranslatorFactory.getNfcDataTranslator(deviceTypeId)
         val header = translator.parseHeader(readData)
+        headerStatus = header.status
+        headerOperation = header.operation
         return DeviceTranslatorAndHeader(header, translator)
     }
 
@@ -118,18 +142,22 @@ class TagCommunicator(
     }
 
     fun prepareDIMForCharacter(dimId: UShort) {
+        step = Step.HANDSHAKE
         val translatorAndHeader = fetchDeviceTranslatorAndHeader()
         val header = translatorAndHeader.nfcHeader
         val translator = translatorAndHeader.translator
         // set app nonce to device ensure when we send back the character that we are preparing
         // the same device we send to
+        step = Step.READY
         nfcData.transceive(translator.getOperationCommandBytes(header, OPERATION_READY))
         // app authenticates, and reads everything, and checks the version
         // The version check is only for the BE when transfering from DIM=0 (pulsemon).
         // This was from the bug when the BE first came out.
         // Check (page 103 [0:1] != 1, 0)
         header.setDimId(dimId)
+        step = Step.CHECKING_DIM
         nfcData.transceive(translator.getOperationCommandBytes(header, OPERATION_CHECK_DIM))
+        step = Step.DONE
     }
 
     // sendCharacter sends a character to the device using the nfcDataGenerator function. The
@@ -141,6 +169,7 @@ class TagCommunicator(
     @OptIn(ExperimentalStdlibApi::class)
     fun sendCharacter(character: NfcCharacter) {
         Log.i(TAG, "Sending Character: $character")
+        step = Step.HANDSHAKE
         val deviceTranslatorAndHeader = fetchDeviceTranslatorAndHeader()
         val translator = deviceTranslatorAndHeader.translator
         val header = deviceTranslatorAndHeader.nfcHeader
@@ -153,14 +182,21 @@ class TagCommunicator(
         }
 
         // Check the product and device ids that they match the target.
-        if (character.getMatchingDeviceTypeId() != header.deviceTypeId) {
+        // A Vital Series character (VB) also goes to a Vital Characters bracelet (type 3): both are read and written with the same translator (see getInstance), but
+        // the character only says it is of the Vital Series, so the upstream check turned those bracelets away.
+        val sameKind = character.getMatchingDeviceTypeId() == header.deviceTypeId ||
+            (character is VBNfcCharacter && header.deviceTypeId == DeviceType.VitalCharactersDeviceType)
+        if (!sameKind) {
             throw IllegalArgumentException("Character doesn't match device type")
         }
 
         // update the memory data
+        step = Step.READY
         nfcData.transceive(translator.getOperationCommandBytes(header, OPERATION_READY))
+        step = Step.AUTHENTICATING
         passwordAuth(translator.cryptographicTransformer)
 
+        step = Step.READING
         val currentNfcData = readNfcData()
         var newNfcData = translator.cryptographicTransformer.decryptData(currentNfcData, nfcData.tag.id)
         if(header.deviceTypeId == DeviceType.VitalBraceletBEDeviceType && ZERO_DIM_ID == character.dimId) {
@@ -171,6 +207,7 @@ class TagCommunicator(
         newNfcData = translator.cryptographicTransformer.encryptData(newNfcData, nfcData.tag.id)
 
         // write nfc data
+        step = Step.WRITING
         val pagedData = ConvertToPages(newNfcData)
         for(pageToWriteIdx in 8..<pagedData.size) {
             val pageToWrite = pagedData[pageToWriteIdx]
@@ -178,8 +215,9 @@ class TagCommunicator(
         }
 
 
+        step = Step.FINISHING
         nfcData.transceive(translator.getOperationCommandBytes(header, OPERATION_TRANSFERED_TO_DEVICE))
-
+        step = Step.DONE
     }
 
     private fun verifyMinimumFirmware(byteArray: ByteArray) {
